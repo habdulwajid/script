@@ -85,29 +85,55 @@ BACKEND=0
 grep -qE '^[[:space:]]*location[[:space:]]+@backend([[:space:]{]|$)' "$VHOST" && BACKEND=1
 
 awk -v backend="$BACKEND" '
+# Pass 1 maps each server block; pass 2 writes the result.
 function clean(s) { gsub(/"[^"]*"|\047[^\047]*\047/, "", s); sub(/#.*/, "", s); return s }
-FNR == 1 { depth = 0; n = 0; cur = 0; pend = 0 }
+function note(m) { print m " in server block " cur > "/dev/stderr" }
+FNR == 1 { depth = 0; n = 0; cur = 0; pend = 0; blk = ""; cand = 0 }
 {
     c = clean($0)
     if (!cur && c ~ /^[[:space:]]*server[[:space:]]*(\{|$)/) { cur = ++n; base = depth; pend = 1 }
-    else if (cur && depth == base + 1) {
-        if (c ~ /^[[:space:]]*if[[:space:]]*\([[:space:]]*\$allowed[[:space:]]*(=|!=)/) check[cur] = 1
-        if (c ~ /^[[:space:]]*location[[:space:]]+\/[[:space:]]*(\{|$)/) loc[cur] = 1
+    if (NR == FNR && cur) {
+        # a multi-line check previously written by this script
+        if (cand && FNR == cand + 1 && $0 != "        return 403;") { other[cur] = 1; cand = 0 }
+        if (cand && FNR == cand + 2) {
+            if ($0 == "    }") { drop[cand] = drop[cand+1] = drop[cand+2] = 1; ours[cur]++; first[cur] = cand }
+            else other[cur] = 1
+            cand = 0
+        }
+    }
+    if (cur && !pend && depth == base + 1) {
+        if (NR == FNR) {
+            if ($0 == "    if ($allowed = 0) { return 403; }") { drop[FNR] = 1; ours[cur]++; first[cur] = FNR }
+            else if ($0 == "    if ($allowed = 0) {") cand = FNR
+            else if (c ~ /^[[:space:]]*if[[:space:]]*\([[:space:]]*\$allowed[[:space:]]*(=|!=)/) other[cur] = 1
+        }
+        if (c ~ /^[[:space:]]*location[[:space:]]+\/[[:space:]]*(\{|$)/) { blk = "root"; opened = 0; hasroot[cur] = 1 }
+        if (c ~ /^[[:space:]]*location[[:space:]]+@backend([[:space:]{]|$)/) { blk = "be"; opened = 0 }
     }
     o = gsub(/\{/, "{", c); x = gsub(/\}/, "}", c)
     depth += o - x
+    if (blk != "") {
+        if (o) opened = 1
+        if (opened && depth <= base + 1) {
+            if (NR == FNR) { if (blk == "be") beend[cur] = FNR; else rootend[cur] = FNR }
+            blk = ""
+        }
+    }
+    if (pend && o && NR == FNR) openline[cur] = FNR
     if (NR != FNR) {
-        print
-        if (pend && o) {
-            if (!check[cur]) {
-                print "    if ($allowed = 0) { return 403; }"
-                print "ADDED: 403 check in server block " cur > "/dev/stderr"
-            } else print "SKIP: 403 check already in server block " cur > "/dev/stderr"
-            if (loc[cur]) print "SKIP: location / already in server block " cur > "/dev/stderr"
-            else if (backend) {
-                print "    location / {\n        try_files $uri @backend;\n    }"
-                print "ADDED: location / in server block " cur > "/dev/stderr"
-            } else print "SKIP: location / not added, no @backend in vhost (server block " cur ")" > "/dev/stderr"
+        target = cur ? (rootend[cur] ? rootend[cur] : openline[cur]) : 0
+        keep = cur && (other[cur] || (ours[cur] == 1 && first[cur] == target + 1))
+        if (!(cur && drop[FNR] && !keep)) print
+        if (cur && FNR == openline[cur] && !hasroot[cur] && backend) {
+            print "    location / {\n        try_files $uri @backend;\n    }"
+            note("ADDED: location /")
+        }
+        if (cur && FNR == target) {
+            if (keep) note("SKIP: 403 check already")
+            else {
+                print "    if ($allowed = 0) {\n        return 403;\n    }"
+                note(ours[cur] ? "MOVED: 403 check" : "ADDED: 403 check")
+            }
         }
     }
     if (pend && o) pend = 0
